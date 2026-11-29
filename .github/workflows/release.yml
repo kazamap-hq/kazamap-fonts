@@ -1,0 +1,61 @@
+# Build one font pack from recipes/<recipe>.json and publish it as a release (tag <id>-<version>).
+# Run by hand only. A release that already exists is never replaced: kazamap pins each zip by its sha256.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      recipe:
+        description: "Recipe name (recipes/<recipe>.json)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.recipe }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RECIPE: ${{ inputs.recipe }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the recipe name
+        run: |
+          printf '%s\n' "$RECIPE" | grep -Eqx '[a-z0-9_]{1,64}' || { echo "invalid recipe name" >&2; exit 1; }
+          test -f "recipes/$RECIPE.json"
+
+      - name: Stop if the release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(jq -r '.id + "-" + .version' "recipes/$RECIPE.json")"
+          if gh release view "$tag" > /dev/null 2>&1; then echo "release $tag already exists" >&2; exit 1; fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Install build_pbf_glyphs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ make zlib1g-dev zip
+          cargo install build_pbf_glyphs --version 1.5.1 --locked
+
+      - name: Build
+        run: sh pack.sh "recipes/$RECIPE.json" out
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Built from \`recipes/$RECIPE.json\` at ${GITHUB_SHA} with build_pbf_glyphs 1.5.1."
+            echo
+            echo '```'
+            cat out/*.sha256
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" out/* --title "$TAG" --notes-file notes.md --target "$GITHUB_SHA"
