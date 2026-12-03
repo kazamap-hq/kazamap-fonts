@@ -1,5 +1,9 @@
 # Build one font pack from recipes/<recipe>.json and publish it as a release (tag <id>-<version>).
 # Run by hand only. A release that already exists is never replaced: kazamap pins each zip by its sha256.
+#
+# The build job runs code from outside (build_pbf_glyphs and its crates, the fetched font files) with a read-only token
+# that is not kept in the checkout. Only the release job, which runs no outside code, can write.
+# Actions are pinned by commit.
 name: release
 
 on:
@@ -9,34 +13,44 @@ on:
         description: "Recipe name (recipes/<recipe>.json)"
         required: true
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: release-${{ inputs.recipe }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     env:
       RECIPE: ${{ inputs.recipe }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Check the recipe name
+      - name: Check the recipe name and tag
+        id: tag
         run: |
           printf '%s\n' "$RECIPE" | grep -Eqx '[a-z0-9_]{1,64}' || { echo "invalid recipe name" >&2; exit 1; }
           test -f "recipes/$RECIPE.json"
+          # Same rules as pack.sh, checked here before the tag is used anywhere
+          tag="$(jq -er 'if (.id | type == "string" and test("\\A[a-z0-9_]{1,64}\\z"))
+              and (.version | type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,31}\\z"))
+              then .id + "-" + .version else error("invalid id or version") end' "recipes/$RECIPE.json")"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Stop if the release exists
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          tag="$(jq -r '.id + "-" + .version' "recipes/$RECIPE.json")"
-          if gh release view "$tag" > /dev/null 2>&1; then echo "release $tag already exists" >&2; exit 1; fi
-          echo "TAG=$tag" >> "$GITHUB_ENV"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then echo "release $TAG already exists" >&2; exit 1; fi
 
       - name: Install build_pbf_glyphs
         run: |
@@ -47,10 +61,33 @@ jobs:
       - name: Build
         run: sh pack.sh "recipes/$RECIPE.json" out
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pack
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RECIPE: ${{ inputs.recipe }}
+      TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pack
+          path: out
+
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          (cd out && sha256sum -c ./*.sha256)
           {
             echo "Built from \`recipes/$RECIPE.json\` at ${GITHUB_SHA} with build_pbf_glyphs 1.5.1."
             echo
@@ -58,4 +95,4 @@ jobs:
             cat out/*.sha256
             echo '```'
           } > notes.md
-          gh release create "$TAG" out/* --title "$TAG" --notes-file notes.md --target "$GITHUB_SHA"
+          gh release create "$TAG" out/* -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md --target "$GITHUB_SHA"

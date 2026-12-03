@@ -18,9 +18,10 @@ OUT="${2:?usage: pack.sh <recipe.json> <out_dir>}"
 command -v build_pbf_glyphs > /dev/null || { echo "pack.sh: build_pbf_glyphs is not installed" >&2; exit 1; }
 
 # Check the recipe (format in README.md). Values are read with jq and passed as arguments, never run as shell code.
+# The fontstack rule is the same as kazamap's (webui/fonts/build_all.sh), so a fontstack built here can be declared there.
 JQ_CHECK='
 def keys_only($k): (keys - $k) == [];
-def fontstack: type == "string" and test("\\A[A-Za-z0-9][A-Za-z0-9 _-]{0,63}\\z");
+def fontstack: type == "string" and test("\\A[A-Za-z0-9](?:[A-Za-z0-9 _-]{0,62}[A-Za-z0-9_-])?\\z");
 def url: type == "string" and test("\\Ahttps://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._~%+/-]+\\z");
 def sha: type == "string" and test("\\A[0-9a-f]{64}\\z");
 if type == "object" and keys_only(["id", "version", "sources", "license"])
@@ -42,7 +43,7 @@ sha256_of() {
 }
 
 fetch() { # <url> <file> <sha256>
-    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-filesize "$FETCH_MAX" -o "$2" -- "$1"
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 20 --max-time 900 --max-filesize "$FETCH_MAX" -o "$2" -- "$1"
     got="$(sha256_of "$2")"
     [ "$got" = "$3" ] || { echo "pack.sh: sha256 mismatch for $1 (expected $3, got $got)" >&2; exit 1; }
 }
